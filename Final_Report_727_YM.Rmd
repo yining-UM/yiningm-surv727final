@@ -131,7 +131,7 @@ word_num <- lengths(strsplit(posts$post_text, "[[:space:]]+"))
 posts <- posts[word_num >= 5, ]
 
 # 25928 posts
-# draw 800 posts from each subreddit for balanced view
+# draw 300 posts from each subreddit for balanced view
 
 set.seed(728)
 post_samples <- posts %>%
