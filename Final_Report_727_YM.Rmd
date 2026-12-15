@@ -177,7 +177,7 @@ post_sample_embeddings <- encode(post_sample_segments$text, model = model)
 set.seed(729)
 
 d <- dist(post_sample_embeddings)
-ks <- 2:10
+ks <- 2:8
 wss <- numeric(length(ks))
 sil_width <- numeric(length(ks))
 
