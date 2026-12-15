@@ -425,7 +425,7 @@ After combining the title and body of each post, I transformed deleted or remove
 
 As long texts can contain several topics and may exceed the embedding model's input limit, I used the R package “sbert” to split combined texts using sentence boundaries, merge sentences under 40 words, and apply a 240-token limit for each segment. Then, I filtered segments with the AI-term list again to retain those related to AI and linked them back to the source post and subreddit.
 
-```{r fig.cap="Flowchart of preprocessing"}
+```{r , fig.cap="Flowchart of preprocessing"}
 include_graphics("Flowchart.png")
 ```
 
@@ -447,7 +447,7 @@ Mean silhouette was highest with 2 clusters (mean silhouette width = 0.065) and 
 
 AI usage and concerns was the largest cluster, accounting for 53% of retained segments. The high-silhouette examples ranged from how AI change everyday life to concerns about students’ AI usage. AI tool experience accounted for 37%, with high-silhouette examples about tool failure and model capability. AI in music accounted for 10%, with examples about AI-generated songs and its ownership. See Table 1 for detailed information. Figure 2 shows the three clusters’ projection on the first two principal components which explained 11.22% of the total variance. The plot shows the clusters differ from one another but also overlap.
 
-```{r fig.cap="PCA plot"}
+```{r , fig.cap="PCA plot"}
 print(plots$overall$pca)
 ```
 
@@ -468,7 +468,7 @@ kable(
 
 To see how segments from each subreddit can be grouped into different themes, Figure 2 shows that AI usage and concerns accounted for 79% to 83% of segments in two general AI dicussion communities (r/ArtificialInteligence: 80%; r/AIDiscussion: 79%), r/jobs (80%), and r/Teachers (83%). AI tool experience accounted for 84% of retained segments in r/ClaudeAI and 76% in r/ChatGPT. AI in music accounted for 86% of segments in r/Music. In r/privacy, the distribution was almost even between AI usage and concerns (54%) and AI tool experience (44%).
 
-```{r fig.cap="Heatmap"}
+```{r ,fig.cap="Heatmap"}
 print(plots$overall$heatmap)
 ```
 
@@ -510,4 +510,4 @@ Yang, P., Han, K., & Diesner, J. (2025). Topics, temporal patterns, and network 
 
 # Github link
 
-Code and data repository：<https://github.com/yining-UM/yiningm-surv727final>
+Code and data repository: <https://github.com/yining-UM/yiningm-surv727final>
