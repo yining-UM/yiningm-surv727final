@@ -1,0 +1,513 @@
+---
+title: "Final Project: Discussion topics about AI on Reddit"
+author: "Yining MAO"
+date: "December 14, 2026"
+output: pdf_document
+fontsize: 12pt
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+```{r}
+### Data Cleaning
+
+library(jsonlite)
+library(sbert)
+library(dplyr)
+library(stringr)
+library(cluster)
+library(ggplot2)
+library(scales)
+library(readr)
+library(readxl)
+library(knitr)
+
+# eight subreddit files
+subreddits <- c("ChatGPT", "ClaudeAI", "ArtificialInteligence", "AIDiscussion", 
+                "jobs", "Music", "Teachers", "privacy")
+plots <- list(overall = list(), subreddits = list())
+
+# match AI terms for all posts
+ai_keywords <- c(
+  "AI", "artificial intelligence", "gen[ -]?AI", "LLMs?",
+  "large language models?", "chatbots?", "GPT",
+  "Chat[ -]?GPT", "GPT-?[3456](?:\\.\\d+)?[a-z]?", "OpenAI",
+  "Claude", "Anthropic", "Gemini", "DeepSeek",
+  "Microsoft Copilot", "GitHub Copilot", 
+  "AI[ -]generated", "AI[ -]detectors?", "AI[ -]detection",
+  "deepfakes?", "voice clon(?:e[sd]?|ing)",
+  "Suno", "Udio", "algorithmic hiring",
+  "automated resume screening"
+)
+ai_pattern <- paste0("\\b(?:", paste(ai_keywords, collapse = "|"), ")\\b")
+
+# load post files
+input_files <- file.path("Data", paste0("r_", subreddits, "_posts.jsonl"))
+
+read_posts <- function(input_file) {
+  input_connection <- file(input_file, open = "r", encoding = "UTF-8")
+  on.exit(close(input_connection))
+  posts <- list()
+  
+  repeat {
+    json_line <- readLines(input_connection, n = 1, warn = FALSE)
+    if (length(json_line) == 0) break
+    
+    post <- fromJSON(json_line, simplifyVector = FALSE)
+    
+    # clean and merge title and body
+    title <- if (is.null(post$title)) {
+      NA_character_
+    } else {
+      as.character(post$title)
+    }
+    
+    selftext <- if (is.null(post$selftext)) {
+      NA_character_ 
+    } else {
+      as.character(post$selftext)
+    }
+    
+    title <- coalesce(title, "")
+    body <- trimws(coalesce(selftext, ""))
+    body[body %in% c("[removed]", "[deleted]")] <- ""
+    post_text <- trimws(paste(title, body, sep = "\n\n"))
+    
+    # remove urls
+    post_text <- gsub("https?://[^[:space:]]*", "", post_text)
+    
+    # remove [ Removed by moderator ]
+    post_text <- gsub("[ Removed by moderator ]", "", post_text, fixed = TRUE)
+    
+    # exclude posts if they don't contain AI terms
+    if (!grepl(ai_pattern, post_text, ignore.case = TRUE, perl = TRUE)) {
+      next
+    }
+    
+    posts[[length(posts) + 1L]] <- data.frame(
+      post_id = if (is.null(post$id)) NA_character_ else as.character(post$id),
+      author = if (is.null(post$author)) NA_character_ else as.character(post$author),
+      subreddit = if (is.null(post$subreddit)) NA_character_ else as.character(post$subreddit),
+      title = title,
+      body = body,
+      post_text = post_text,
+      created_utc = if (is.null(post$created_utc)) {
+        NA_real_
+      } else {
+        as.numeric(post$created_utc)
+      },
+      score = if (is.null(post$score)) NA_real_ else as.numeric(post$score),
+      stringsAsFactors = FALSE
+    )
+  }
+  
+  do.call(rbind, posts)
+}
+
+# get posts
+posts <- do.call(rbind, lapply(input_files, read_posts))
+
+posts$created_at <- as.POSIXct(
+  posts$created_utc, origin = "1970-01-01", tz = "UTC"
+)
+
+# include posts in the time interval
+posts <- subset(posts, 
+                created_at >= as.POSIXct("2026-08-01", tz = "UTC") &
+                  created_at <  as.POSIXct("2026-10-01", tz = "UTC")
+                )
+
+## save results of posts
+#write.csv(posts, "reddit_posts.csv", row.names = FALSE, na = "",
+#          fileEncoding = "UTF-8")
+
+# delete posts with less than 5 words (combining title and body)
+word_num <- lengths(strsplit(posts$post_text, "[[:space:]]+"))
+posts <- posts[word_num >= 5, ]
+
+# 25928 posts
+# draw 800 posts from each subreddit for balanced view
+
+set.seed(728)
+post_samples <- posts %>%
+  group_by(subreddit) %>%
+  slice_sample(n = 300) %>%
+  ungroup()
+```
+
+```{r}
+### Embedding for segments of posts
+
+# split sample posts under allowed tokens for embedding
+# also because long posts may include different topics
+
+# uncomment the following two lines if not installed
+# model_download(model = "all-MiniLM-L6-v2", quiet = TRUE)
+# install_runtime()
+
+model <- load_model("all-MiniLM-L6-v2")
+post_sample_segments <- segment(post_samples$post_text, level = "sentence",
+  merge_below = 40, max_tokens = 240,
+  model = model)
+
+# link to original post
+post_sample_segments$post_id <- 
+  post_samples$post_id[post_sample_segments$document_id]
+post_sample_segments$subreddit <- 
+  post_samples$subreddit[post_sample_segments$document_id]
+post_sample_segments$created_at <- 
+  post_samples$created_at[post_sample_segments$document_id]
+
+# filter segments related with AI
+post_sample_segments <- post_sample_segments %>%
+  filter(grepl(ai_pattern, text, ignore.case = TRUE, perl = TRUE))
+
+# generate embedding for segments
+post_sample_embeddings <- encode(post_sample_segments$text, model = model)
+```
+
+```{r}
+### Overall clustering
+
+set.seed(729)
+
+d <- dist(post_sample_embeddings)
+ks <- 2:10
+wss <- numeric(length(ks))
+sil_width <- numeric(length(ks))
+
+for (i in seq_along(ks)) {
+  km <- kmeans(post_sample_embeddings, centers = ks[i], nstart = 50, iter.max = 100)
+  wss[i] <- km$tot.withinss
+  sil <- silhouette(km$cluster, d)
+  sil_width[i] <- mean(sil[, "sil_width"])
+}
+
+overall_checks <- data.frame(k = ks, wss = wss, sil_width=sil_width)
+
+plots$overall$elbow <- ggplot(overall_checks, aes(k, wss)) +
+  geom_line() +
+  geom_point() +
+  labs(xlab = "Number of clusters",
+       ylab = "Within-cluster SS", 
+       title = "Overall K-means elbow plot")
+
+plots$overall$silhouette <- ggplot(overall_checks, aes(k, sil_width)) +
+  geom_line() +
+  geom_point() +
+  labs(xlab = "Number of clusters",
+       ylab = "Mean silhouette width", 
+       title = "Overall mean silhouette width")
+```
+
+```{r}
+## check which k is most appropriate
+
+## k=2
+set.seed(730)
+km_2 <- kmeans(post_sample_embeddings, centers = 2, nstart = 50, iter.max = 100)
+sil.km <- silhouette(km_2$cluster, d)
+
+# 10 segments closest to each cluster center
+nearest_posts_2 <- post_sample_segments %>%
+  mutate(cluster = km_2$cluster, sil_width = sil.km[, "sil_width"]) %>%
+  group_by(cluster) %>%
+  slice_max(sil_width, n=10, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(cluster, subreddit, sil_width, text)
+
+## k=3
+km_3 <- kmeans(post_sample_embeddings, centers = 3, nstart = 50, iter.max = 100)
+sil.km <- silhouette(km_3$cluster, d)
+
+# 10 segments closest to each cluster center
+nearest_posts_3 <- post_sample_segments %>%
+  mutate(cluster = km_3$cluster, sil_width = sil.km[, "sil_width"]) %>%
+  group_by(cluster) %>%
+  slice_max(sil_width, n=10, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(cluster, subreddit, sil_width, text)
+
+km_5 <- kmeans(post_sample_embeddings, centers = 5, nstart = 50, iter.max = 100)
+sil.km <- silhouette(km_5$cluster, d)
+
+# 10 segments closest to each cluster center
+nearest_posts_5 <- post_sample_segments %>%
+  mutate(cluster = km_5$cluster, sil_width = sil.km[, "sil_width"]) %>%
+  group_by(cluster) %>%
+  slice_max(sil_width, n=10, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(cluster, subreddit, sil_width, text)
+```
+
+```{r}
+## pca plot
+
+km_final <- km_3
+pca <- prcomp(post_sample_embeddings, center = TRUE, scale. = FALSE)
+pca_variance <- pca$sdev^2 / sum(pca$sdev^2)
+cluster_colors <- c("#006ab7", "#d53649", "#29a25b")
+pca_plot <- data.frame(PC1 = pca$x[, 1], PC2 = pca$x[, 2],
+                       Cluster = factor(km_final$cluster, levels = 1:3,
+                                        labels = c("AI usage and concerns", 
+                                                   "AI in Music", 
+                                                   "AI tool experience")))
+
+plots$overall$pca <- ggplot(pca_plot, aes(x = PC1, y = PC2, color = Cluster)) +
+  geom_point(size = 0.6, alpha = 0.45) +
+  scale_color_manual(values = cluster_colors) +
+  labs(title = "PCA of Overall Reddit Segment Embeddings") +
+  theme_minimal()
+```
+
+```{r}
+### heatmap
+
+# calculate the share of segments in each cluster within each subreddit
+cluster_counts <- table(
+  Subreddit = post_sample_segments$subreddit,
+  Cluster = factor(km_final$cluster, levels = 1:3)
+)
+
+heatmap_data <- as.data.frame(
+  prop.table(cluster_counts, margin = 1),
+  responseName = "proportion"
+)
+
+# label three clusters
+heatmap_data$Cluster <- factor(
+  heatmap_data$Cluster,
+  levels = 1:3,
+  labels = c("AI usage and concerns", 
+             "AI in Music", 
+             "AI tool experience")
+)
+
+plots$overall$heatmap <- ggplot(heatmap_data, aes(x = Cluster, 
+                                                  y = Subreddit, 
+                                                  fill = proportion)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = scales::percent(proportion, accuracy = 1))) +
+  scale_fill_gradient(
+    low = "white", high = "#173F73",
+    limits = c(0, 1), labels = label_percent()
+  ) +
+  labs(title = "Topic-Subreddit Heatmap", 
+       x = "Topic", y = "Subreddit", fill = "Segment share") +
+  theme_minimal() +
+  theme(panel.grid = element_blank())
+```
+
+```{r}
+### clustering for each subreddit
+
+## choose k for each subreddit
+set.seed(731)
+
+subreddit_checks <- list()
+subreddit_examples <- list()
+subreddit_fits <- list()
+
+for (sub in subreddits) {
+  # segments within this subreddit to compare k
+  sub_rows <- which(post_sample_segments$subreddit == sub)
+  sub_embed <- post_sample_embeddings[sub_rows, , drop = FALSE]
+  
+  d <- dist(sub_embed)
+  ks <- 2:8
+  wss <- numeric(length(ks))
+  sil_width <- numeric(length(ks))
+  fits <- list()
+  sil.km2 <- list()
+  
+  for (i in seq_along(ks)) {
+    k <- ks[i]
+    km <- kmeans(sub_embed, centers = k, nstart = 50, iter.max = 100)
+    sil <- silhouette(km$cluster, d)
+    
+    wss[i] <- km$tot.withinss
+    sil_width[i] <- mean(sil[, "sil_width"])
+    fits[[as.character(k)]] <- km
+    sil.km2[[as.character(k)]] <- sil
+  }
+  
+  subreddit_checks[[sub]] <- tibble(k = ks, wss = wss, sil_width = sil_width)
+  subreddit_fits[[sub]] <- list(fits = fits, silhouettes = sil.km2)
+  sub_checks <- subreddit_checks[[sub]]
+  
+  plots$subreddits[[sub]] <- list(
+    elbow = ggplot(sub_checks, aes(k, wss)) +
+    geom_line() +
+    geom_point() +
+    labs(xlab = "Number of clusters",
+         ylab = "Within-cluster SS", 
+         title = sprintf("r/%s: K-means elbow plot", sub)),
+  
+  silhouette <- ggplot(overall_checks, aes(k, sil_width)) +
+    geom_line() +
+    geom_point() +
+    labs(xlab = "Number of clusters",
+         ylab = "Mean silhouette width", 
+         title = sprintf("r/%s: Mean silhouette width", sub))
+    )
+  
+  # keep the 5 segments closest to each cluster center
+  for (k in c(2, 3, 4)) {
+    k_now <- as.character(k)
+    subreddit_examples[[sub]][[k_now]] <- post_sample_segments[sub_rows, ] %>%
+      mutate(cluster = fits[[k_now]]$cluster,
+             sil_width = sil.km2[[k_now]][, "sil_width"]) %>%
+      group_by(cluster) %>%
+      slice_max(sil_width, n = 5, with_ties = FALSE) %>%
+      ungroup() %>%
+      select(cluster, post_id, sil_width, text)
+  }
+}
+```
+
+```{r}
+# pca plot for each subreddit with chosen k
+final_k <- c("ChatGPT" = 3, "ClaudeAI" = 3, 
+             "ArtificialInteligence" = 2, "AIDiscussion" = 2, 
+             "jobs" = 3, "Music" = 2, "Teachers" = 2, "privacy" = 2)
+
+cluster_colors2 <- c("#006ab7", "#d53649", "#29a25b", "#7fa3d5")
+final_examples <- list()
+
+for (sub in subreddits) {
+  k <- as.character(final_k[[sub]])
+  km <- subreddit_fits[[sub]]$fits[[k]]
+  final_examples[[sub]] <- subreddit_examples[[sub]][[k]]
+  
+  # pca plot
+  rows <- which(post_sample_segments$subreddit == sub)
+  pca <- prcomp(post_sample_embeddings[rows, , drop=FALSE], 
+                center = TRUE, scale. = FALSE)
+  sub_colors <- cluster_colors2[seq_len(final_k[[sub]])]
+  
+  pca_plot <- data.frame(PC1 = pca$x[, 1], PC2 = pca$x[, 2],
+                         Cluster = factor(km$cluster, 
+                                          levels = seq_len(final_k[[sub]]),
+                                          labels = paste("Cluster", 
+                                                         seq_len(final_k[[sub]]))))
+  
+  plots$subreddit[[sub]]$pca <- ggplot(pca_plot, aes(x = PC1, 
+                                                     y = PC2, 
+                                                     color = Cluster)) +
+    geom_point(size = 0.6, alpha = 0.6) +
+    scale_color_manual(values = sub_colors) +
+    labs(title = sprintf("r/%s: PCA of subreddit embeddings", sub)) +
+    theme_minimal()
+}
+
+#print(plots$subreddit[["ChatGPT"]]$pca)
+#top_segments <- bind_rows(final_examples, .id = "community")
+#write.csv(top_segments, "subreddit_top5_posts.csv",
+#          row.names = FALSE, fileEncoding = "UTF-8")
+```
+
+# Introduction
+
+Artificial intelligence has increasingly shapes how people work, study, and create, especially since the release of ChatGPT in 2022. Thus, it is important to understand how people discuss its usage and potential issues. Prior studies have used topic modeling and sentiment analysis to analyze themes in AI-related subreddits and have identified topics from high-level AI concepts to AI’s practical applications and social impacts (Yang et al. 2025, Chen et al., 2026). This study analyze AI-related posts among 8 subreddits focusing on specific AI tools, general AI discussion, and topics outside of AI. It aims to understand what topics most commonly appear in these Reddit posts, and how these topics vary across communities. To answer these research questions, I identify three broad themes in the eligible sample, compare their relative prevalence across eight subreddits, and analyze each individual subreddit to identify more specific themes.
+
+# Method
+
+## Data source
+
+I downloaded public Reddit posts as JSON Lines files using Arthur Heitmann's subreddit download tool ([https://arctic-shift.photon-reddit.com/download-tool).](https://arctic-shift.photon-reddit.com/download-tool).) I selected two subreddits focusing on specific tools (r/ChatGPT and r/ClaudeAI), two focusing on general AI discussion (r/ArtificialInteligence and r/AIDiscussion), and four whose main focus is outside AI (r/jobs, r/Music, r/Teachers, and r/privacy). Selecting diverse subreddits allows us to analyze and compare AI-focused discussions and the AI discussions in practical contexts. I extracted posts within a two-month window, August to September 2026 (UTC), and analyzed text consists of the titles and bodies of the posts.
+
+After combining the title and body of each post, I transformed deleted or removed bodies into empty strings. I also stripped URLs and moderator-removal notices from the combined texts. Next, I filtered combined texts to keep those containing at least five words and matched at least one AI term case-insensitively, including direct terms such as artificial intelligence and LLM, tool terms such as \*ChatGPT\* and \*Claude\*, and terms in specific context such as voice cloning and algorithmic hiring. I screened posts in all eight subreddits so that the retained posts explicitly mention AI, which I classify as AI-related. Then, I randomly sampled up to 300 eligible posts per subreddit without replacement to control the influence of the larger communities.
+
+As long texts can contain several topics and may exceed the embedding model's input limit, I used the R package “sbert” to split combined texts using sentence boundaries, merge sentences under 40 words, and apply a 240-token limit for each segment. Then, I filtered segments with the AI-term list again to retain those related to AI and linked them back to the source post and subreddit.
+
+```{r fig.cap="Flowchart of preprocessing"}
+include_graphics("Flowchart.png")
+```
+
+## Statistical analysis
+
+Previous study showed that sentence embeddings performs well in tasks such as large-scale semantic clustering (Reimers & Gurevych, 2019). To address the research questions, I encoded each retained segment as a normalized 384-dimensional vector using the embedding model “all-MiniLM-L6-v2”.
+
+For the first aim, I fitted Euclidean K-means to the embeddings with 50 random starts per fit. I compared from two clusters (K=2) to eight clusters (K=8) using the elbow point in the within-cluster sum of squares and mean silhouette width. To decide the number of clusters through assessing interpretability, I read the ten segments with the highest silhouette width per cluster for two, three and five clusters. I then chose an appropriate number of clusters and assigned descriptive labels to the clusters. For visualization, I projected the embeddings onto the first two principal components.
+
+For the second aim, I calculated the share of retained segments in each cluster within each subreddit. The percentages or shares represent how much  segments in each subreddit fall into the themes, showing which topic the subreddits mainly discuss. I created a heatmap with topic as x-axis and subreddits as y-axis to better visualize the results. I also fitted K-means within each subreddit to explore more specific themes using similar pipeline as how I address the first aim. I examined five segments with the highest silhouette width per cluster when they were grouped into two, three, or five clusters separately. I then chose two or three clusters per subreddit for the exploratory analysis. I provided a table of subreddits and its corresponding clusters.
+
+# Results
+
+## Overall topics across subreddits
+
+The eight extracted files contained 78,053 posts, and the preprocessing steps left 25,928 eligible posts. I sampled 2,282 posts from the eligible posts, with 300 posts from each subreddit except r/Music (284) and r/privacy (198). I used all eligible posts from these two subreddits as they did not reach the sampling limit. All sampled posts were splited and cleaned to get a total of 2,894 retained segments.
+
+Mean silhouette was highest with 2 clusters (mean silhouette width = 0.065) and there is no obvious elbow in the K-means elbow plot. I chose to use three clusters because it distinguished AI in music as a separate theme, and the other two clusters seemed more interpretable.
+
+AI usage and concerns was the largest cluster, accounting for 53% of retained segments. The high-silhouette examples ranged from how AI change everyday life to concerns about students’ AI usage. AI tool experience accounted for 37%, with high-silhouette examples about tool failure and model capability. AI in music accounted for 10%, with examples about AI-generated songs and its ownership. See Table 1 for detailed information. Figure 2 shows the three clusters’ projection on the first two principal components which explained 11.22% of the total variance. The plot shows the clusters differ from one another but also overlap.
+
+```{r fig.cap="PCA plot"}
+print(plots$overall$pca)
+```
+
+```{r}
+overall_topics <- read_excel("Topics.xlsx", sheet = "Overall")
+
+kable(
+  overall_topics,
+  format = "latex",
+  booktabs = TRUE,
+  row.names = FALSE,
+  align = c("p{0.4\\linewidth}", "p{0.6\\linewidth}"),
+  caption = "Themes and example post in overall clustering."
+)
+```
+
+## Topic prevalence in each subreddit
+
+To see how segments from each subreddit can be grouped into different themes, Figure 2 shows that AI usage and concerns accounted for 79% to 83% of segments in two general AI dicussion communities (r/ArtificialInteligence: 80%; r/AIDiscussion: 79%), r/jobs (80%), and r/Teachers (83%). AI tool experience accounted for 84% of retained segments in r/ClaudeAI and 76% in r/ChatGPT. AI in music accounted for 86% of segments in r/Music. In r/privacy, the distribution was almost even between AI usage and concerns (54%) and AI tool experience (44%).
+
+```{r fig.cap="Heatmap"}
+print(plots$overall$heatmap)
+```
+
+The music theme was particularly concentrated as it mostly concerned AI-generated music and were not commonly discussed in subreddits other than r/Music. In r/privacy, users discussed both specific chatbot features and more general concerns about data use, which may lead to only ten percent difference in the shares falling in the two topics.
+
+The subreddit-specific clustering revealed more context-based topics. In r/Teachers, one cluster included discussions of AI use in student writing and school expectations, and another included teachers using AI for planning curriculum. In r/privacy, examples ranged from questions about chatbot data retention to discussions of organizational data control and surveillance. In r/jobs, examples included AI-assisted applications and automated screening, as well as a separate discussion about what jobs AI might replace or create. These topics were labeled by reading high-silhouette examples and summarized the content of subreddit-specific clusters. Detailed information are shown in Table 2.
+
+```{r}
+subreddit_topics <- read_excel("Topics.xlsx", sheet = "Subreddits")
+
+kable(
+  subreddit_topics,
+  format = "latex",
+  booktabs = TRUE,
+  row.names = FALSE,
+  align = c("p{0.22\\linewidth}", "p{0.25\\linewidth}", "p{0.42\\linewidth}"),
+  longtable = TRUE,
+  caption = "Themes and example post in subreddit-specific clustering."
+)
+```
+
+# Discussion
+
+This analysis gives a broad answer to what Reddit users discuss about AI. Posts covered how AI is used and the concerns it brings, how it is applied to music, and what people experience with some particular AI tools. The shares of segments falling into each theme changed across subreddits, and the within-subreddit clustering gave more detail about which topics emerge in specific context. For example, discussions of AI in education-related fields (r/Teachers) involved both concerns about how to respond to students' use of AI and planning curriculum using AI or on about AI. Researchers interested in AI-related discussion topics in other particular communities could use this workflow to choose relevant communities and identify corresponding topics within these communities.
+
+The results describe selected posts from eight subreddits over a short time interval. The sample also excludes posts without expliciting containing AI terms and can miss passages that discuss about AI indirectly. In the mean time, an AI term can appear when users are mainly discussing unrelated issues. Moreover, the list of AI terms used in this analysis is not exhausive. Therefore, some generally-discussed topics may not be captured. Future work could implement similar analysis using posts from a wider range of subreddits and an expanded list of AI terms. It may also consider alternative ways to determine whether the posts are mainly discussing AI.
+
+The fixed sampling limit supports comparisons across subreddits, but the number of segments in each post still varies. As a result, longer posts can have more influence on the segment shares and the clusters. Future research can consider using sampling within each post’s segments.
+
+The K-means clustering assigns each segment to a single cluster, even when the text may combine multiple ideas. The overlap among clusters and the reliance on manually interpreted examples on only one coder may lead to ambiguous labeling. Future research can consider spliting the posts into smaller segments and recruit codes from diverse background to interpret the clustering results.
+
+# Reference
+
+Chen, X., Khoei, T. T., & Singh, A. (2026). Exploring public converse on AI via reddit: A topic modeling and sentiment analysis approach. *Journal of Social Computing*, *7*(1), 94–109. <https://doi.org/10.23919/jsc.2026.0002>
+
+Reimers, N., & Gurevych, I. (2019). *Sentence-BERT: Sentence embeddings using siamese BERT-Networks* (pp. 3982–3992). <https://aclanthology.org/D19-1410.pdf>
+
+Yang, P., Han, K., & Diesner, J. (2025). Topics, temporal patterns, and network characteristics of AI-Related discourse on reddit. *Lecture Notes in Computer Science*, 333–344. <https://doi.org/10.1007/978-3-031-78554-2_22>
+
+# Github link
+
+Code and data repository：<https://github.com/yining-UM/yiningm-surv727final>
